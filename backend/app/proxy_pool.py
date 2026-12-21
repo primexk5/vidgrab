@@ -16,6 +16,7 @@ import concurrent.futures
 import json
 import logging
 import re
+import threading
 import time
 from typing import Callable
 
@@ -36,17 +37,23 @@ PROXY_SOURCES = (
 PROXY_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}$")
 CONNECTIVITY_URL = "https://www.youtube.com/generate_204"
 CACHE_KEY = "ytdlp:public-proxies"
+DISCOVERY_LOCK_KEY = "ytdlp:public-proxies:discovering"
+DISCOVERY_FAILED_KEY = "ytdlp:public-proxies:failed"
 CACHE_TTL_SECONDS = 1800
+DISCOVERY_LOCK_TTL_SECONDS = 180
+DISCOVERY_FAILED_TTL_SECONDS = 60
 MAX_PER_SOURCE = 40
 MAX_CANDIDATES = 180
 CONNECT_WORKERS = 32
 CONNECT_TIMEOUT = 4.0
-VALIDATE_WORKERS = 3
+# Keep validation concurrency low: on a 512 MB instance each yt-dlp process is costly.
+VALIDATE_WORKERS = 2
 MAX_VALIDATE = 12
 DEFAULT_WANT = 1
 
 _redis_client = None
 _memory_cache: dict[str, object] = {"proxies": [], "expires": 0.0}
+_discover_lock = threading.Lock()
 
 
 def _get_redis(settings: Settings):
@@ -213,3 +220,81 @@ def discover_proxies(
     else:
         clear_cached_proxies(settings)
     return working
+
+
+def _recently_failed(settings: Settings) -> bool:
+    redis_client = _get_redis(settings)
+    if redis_client is None:
+        return False
+    try:
+        return bool(redis_client.get(DISCOVERY_FAILED_KEY))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def get_or_discover_proxies(
+    settings: Settings,
+    validate: Callable[[str], bool],
+    want: int = DEFAULT_WANT,
+) -> list[str]:
+    """Return cached working proxies, running at most one discovery at a time (API + worker).
+
+    Concurrent callers (multiple HTTP requests, or the API and the Celery worker)
+    wait for the in-flight discovery and then reuse its cached result instead of
+    spawning duplicate yt-dlp processes on a small instance.
+    """
+    cached = load_cached_proxies(settings)
+    if cached:
+        return cached
+    if _recently_failed(settings):
+        return []
+
+    redis_client = _get_redis(settings)
+    deadline = time.monotonic() + 100.0
+
+    with _discover_lock:
+        cached = load_cached_proxies(settings)
+        if cached:
+            return cached
+        if _recently_failed(settings):
+            return []
+
+        acquired = True
+        if redis_client is not None:
+            try:
+                acquired = bool(
+                    redis_client.set(DISCOVERY_LOCK_KEY, "1", nx=True, ex=DISCOVERY_LOCK_TTL_SECONDS)
+                )
+            except Exception:  # noqa: BLE001
+                acquired = True
+
+        if not acquired:
+            # Another process is discovering. Wait for its result instead of duplicating work.
+            while time.monotonic() < deadline:
+                time.sleep(1.5)
+                cached = load_cached_proxies(settings)
+                if cached:
+                    return cached
+                if _recently_failed(settings):
+                    return []
+                try:
+                    if not redis_client.get(DISCOVERY_LOCK_KEY):
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+            return load_cached_proxies(settings)
+
+        try:
+            working = discover_proxies(settings, validate, want=want)
+            if not working and redis_client is not None:
+                try:
+                    redis_client.set(DISCOVERY_FAILED_KEY, "1", ex=DISCOVERY_FAILED_TTL_SECONDS)
+                except Exception:  # noqa: BLE001
+                    pass
+            return working
+        finally:
+            if redis_client is not None:
+                try:
+                    redis_client.delete(DISCOVERY_LOCK_KEY)
+                except Exception:  # noqa: BLE001
+                    pass

@@ -965,13 +965,11 @@ def _validate_proxy_for_youtube(url: str, settings: Settings, proxy: str) -> boo
 def _extract_youtube_via_public_proxy(url: str, settings: Settings) -> tuple[dict[str, Any], str]:
     """Extract YouTube info through a working public proxy (cached in Redis, else discovered)."""
     last_error: APIError | None = None
+    validator = lambda proxy: _validate_proxy_for_youtube(url, settings, proxy)
     for _ in range(2):
         proxies = proxy_pool.load_cached_proxies(settings)
         if not proxies:
-            proxies = proxy_pool.discover_proxies(
-                settings,
-                lambda proxy: _validate_proxy_for_youtube(url, settings, proxy),
-            )
+            proxies = proxy_pool.get_or_discover_proxies(settings, validator)
         if not proxies:
             break
         for proxy in proxies:
@@ -1097,62 +1095,15 @@ def download_youtube_info(
         raise translate_ytdlp_error(message) from exc
 
 
-DIAGNOSTIC_YOUTUBE_CLIENTS: tuple[tuple[str, ...] | None, ...] = (
-    None,
-    ("android_vr",),
-    ("web_embedded",),
-    ("web_safari",),
-    ("ios",),
-    ("mweb",),
-    ("tv",),
-    ("tv_simply",),
-    ("android",),
-)
+WARMUP_YOUTUBE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 
-def diagnose_youtube(url: str, settings: Settings | None = None) -> dict[str, Any]:
-    """Temporary diagnostics: report which yt-dlp clients work from this host."""
+def warm_youtube_proxies(settings: Settings | None = None) -> None:
+    """Background helper: populate the public-proxy cache after startup on cloud hosts."""
     settings = settings or get_settings()
-    client_results: list[dict[str, Any]] = []
-    for clients in DIAGNOSTIC_YOUTUBE_CLIENTS:
-        options = base_ydl_options(settings, youtube_clients=clients)
-        options["skip_download"] = True
-        started = time.monotonic()
-        entry: dict[str, Any] = {"clients": list(clients) if clients else "default"}
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=False) or {}
-            formats = info.get("formats") or []
-            entry.update(
-                {
-                    "ok": True,
-                    "format_count": len(formats),
-                    "formats": [
-                        f"{fmt.get('format_id')}:{fmt.get('ext')}:{fmt.get('vcodec')}:{fmt.get('acodec')}:{fmt.get('height')}"
-                        for fmt in formats[:5]
-                    ],
-                }
-            )
-        except Exception as exc:  # noqa: BLE001 - diagnostics
-            entry.update({"ok": False, "error": strip_ansi(str(exc))[:240]})
-        entry["elapsed"] = round(time.monotonic() - started, 1)
-        client_results.append(entry)
-
-    search_results: dict[str, Any] = {}
-    for label, skip in (("webpage", False), ("skip_webpage", True)):
-        options = base_ydl_options(settings, skip_webpage=skip)
-        options.update({"skip_download": True, "extract_flat": "in_playlist", "playlistend": 3})
-        started = time.monotonic()
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info("ytsearch3:test query", download=False) or {}
-            entries = [entry for entry in (info.get("entries") or []) if entry] if isinstance(info, dict) else []
-            search_results[label] = {"ok": True, "count": len(entries), "elapsed": round(time.monotonic() - started, 1)}
-        except Exception as exc:  # noqa: BLE001 - diagnostics
-            search_results[label] = {
-                "ok": False,
-                "error": strip_ansi(str(exc))[:240],
-                "elapsed": round(time.monotonic() - started, 1),
-            }
-
-    return {"url": url, "clients": client_results, "search": search_results}
+    try:
+        proxy_pool.clear_cached_proxies(settings)
+        info = extract_youtube_info(WARMUP_YOUTUBE_URL, settings, allow_public_proxies=True)
+        logger.info("Proxy warm-up finished (proxy=%s)", info.get("__vidgrab_via_proxy"))
+    except Exception as exc:  # noqa: BLE001 - warm-up must never crash the API
+        logger.warning("Proxy warm-up failed: %s", exc)

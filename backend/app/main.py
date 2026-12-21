@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -22,10 +24,10 @@ from .config import get_settings
 from .downloader import (
     EXTENSIONS,
     SPOTIFY_AUDIO_BITRATE_KBPS,
-    diagnose_youtube,
     fetch_spotify_track,
     get_media_info,
     parse_format_id,
+    warm_youtube_proxies,
 )
 from .errors import APIError
 from .files import build_file_response
@@ -58,6 +60,13 @@ async def lifespan(app: FastAPI):
     store = JobStore(client, settings.job_ttl_seconds, settings.file_ttl_seconds)
     app.state.store = store
     app.state.rate_limiter = RateLimiter(store, settings.rate_limit_window_seconds)
+
+    # On hosted/cloud instances (Render etc.) YouTube bot-checks the server IP, so
+    # prepare the public-proxy cache in the background while the app starts serving.
+    on_hosted_platform = bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID")) or settings.trust_proxy_headers
+    if settings.ytdlp_public_proxies and on_hosted_platform and not settings.ytdlp_proxy:
+        threading.Thread(target=warm_youtube_proxies, args=(settings,), daemon=True).start()
+
     try:
         yield
     finally:
@@ -174,15 +183,6 @@ def health(request: Request) -> dict[str, Any]:
         "yt_dlp": yt_dlp.version.__version__,
         "version": "1.0.0",
     }
-
-
-@app.get("/debug/youtube", tags=["meta"])
-def debug_youtube(url: str) -> dict[str, Any]:
-    """Temporary diagnostics endpoint: shows which yt-dlp clients work from this host."""
-    target = validate_media_url(url)
-    if detect_platform(target) != "youtube":
-        raise APIError("invalid_url", "Diagnostics only support YouTube URLs.", 422)
-    return diagnose_youtube(target, get_settings())
 
 
 @app.post(
