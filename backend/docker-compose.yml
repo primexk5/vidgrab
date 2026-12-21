@@ -1,0 +1,80 @@
+name: vidgrab
+
+x-app-environment: &app-environment
+  REDIS_URL: redis://redis:6379/0
+  DATA_DIR: /data
+  FILE_TTL_SECONDS: ${FILE_TTL_SECONDS:-3600}
+  JOB_TTL_SECONDS: ${JOB_TTL_SECONDS:-3600}
+  YTDLP_PROXY: ${YTDLP_PROXY:-}
+  YTDLP_COOKIES_FILE: ${YTDLP_COOKIES_FILE:-}
+  YTDLP_SOCKET_TIMEOUT: ${YTDLP_SOCKET_TIMEOUT:-30}
+  YTDLP_FORCE_IPV4: ${YTDLP_FORCE_IPV4:-true}
+  MAX_DURATION_SECONDS: ${MAX_DURATION_SECONDS:-14400}
+  RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+  DEFAULT_RATE_LIMIT: ${DEFAULT_RATE_LIMIT:-180}
+  INFO_RATE_LIMIT: ${INFO_RATE_LIMIT:-30}
+  DOWNLOAD_RATE_LIMIT: ${DOWNLOAD_RATE_LIMIT:-15}
+  STATUS_RATE_LIMIT: ${STATUS_RATE_LIMIT:-300}
+  FILE_RATE_LIMIT: ${FILE_RATE_LIMIT:-60}
+  TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+  CORS_ORIGINS: ${CORS_ORIGINS:-*}
+  AUTO_UPDATE_YTDLP: ${AUTO_UPDATE_YTDLP:-1}
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment: *app-environment
+    ports:
+      - "${API_BIND:-0.0.0.0}:${API_PORT:-8000}:8000"
+    volumes:
+      - downloads:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["sh", "-c", "celery -A app.tasks worker --loglevel=INFO --concurrency=${WORKER_CONCURRENCY:-2}"]
+    environment: *app-environment
+    volumes:
+      - downloads:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    stop_grace_period: 30s
+
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["sh", "-c", "celery -A app.tasks beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule"]
+    environment: *app-environment
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  downloads:

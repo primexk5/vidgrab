@@ -1,0 +1,9 @@
+# /etc/cron.d/vidgrab-ytdlp-update
+# Daily yt-dlp update for VidGrab. Install with:
+#   sudo cp /opt/vidgrab/backend/cron/ytdlp-update.cron /etc/cron.d/vidgrab-ytdlp-update
+#   sudo chmod 0644 /etc/cron.d/vidgrab-ytdlp-update
+# Adjust the path if the repository is not checked out at /opt/vidgrab.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+15 4 * * * root /opt/vidgrab/backend/scripts/update_ytdlp.sh >> /var/log/vidgrab-ytdlp-update.log 2>&1

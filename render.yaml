@@ -1,0 +1,38 @@
+# Render Blueprint for VidGrab.
+#
+# One Docker web service runs Redis + Celery (worker with embedded beat) + FastAPI
+# in the same container (see backend/scripts/start-all.sh). The API and worker must
+# share /data for finished downloads, which separate Render services cannot do.
+#
+# Deploy: push this repo to GitHub, then in Render choose New + -> Blueprint and
+# select the repo. Or create a Web Service manually with:
+#   Runtime: Docker | Root Directory: backend | Dockerfile: ./Dockerfile
+#   Docker Command: /app/scripts/start-all.sh
+#   Env: DATA_DIR=/data, REDIS_URL=redis://127.0.0.1:6379/0,
+#        TRUST_PROXY_HEADERS=true, YTDLP_FORCE_IPV4=true,
+#        AUTO_UPDATE_YTDLP=1, WORKER_CONCURRENCY=1
+# Optional env vars to add in the dashboard if YouTube blocks Render's IPs:
+#   YTDLP_PROXY (http://user:pass@host:port or socks5://host:1080)
+services:
+  - type: web
+    name: vidgrab-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerCommand: /app/scripts/start-all.sh
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      - key: REDIS_URL
+        value: redis://127.0.0.1:6379/0
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: YTDLP_FORCE_IPV4
+        value: "true"
+      - key: AUTO_UPDATE_YTDLP
+        value: "1"
+      - key: WORKER_CONCURRENCY
+        value: "1"
