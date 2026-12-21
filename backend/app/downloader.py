@@ -15,6 +15,7 @@ import httpx
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
+from . import proxy_pool
 from .config import Settings, get_settings
 from .errors import APIError
 from .security import detect_platform
@@ -63,11 +64,12 @@ def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text or "").strip()
 
 
-def translate_ytdlp_error(raw_message: str) -> APIError:
+def translate_ytdlp_error(raw_message: str, *, log_warning: bool = True) -> APIError:
     """Map noisy yt-dlp errors onto stable API errors the app can present."""
     message = strip_ansi(raw_message)
     lowered = message.lower()
-    logger.warning("yt-dlp error: %s", message[:500])
+    if log_warning:
+        logger.warning("yt-dlp error: %s", message[:500])
 
     # YouTube shows this to datacenter/cloud IPs (Render, Fly, VPS, ...). It must be
     # checked before the generic "sign in" rule below.
@@ -239,11 +241,10 @@ YOUTUBE_CLIENT_ATTEMPTS: tuple[tuple[str, ...] | None, ...] = (
 RETRYABLE_YOUTUBE_CODES = {
     "upstream_bot_check",
     "upstream_forbidden",
-    "private_or_restricted",
     "unsupported_url",
     "download_failed",
-    "video_unavailable",
 }
+PROXY_FALLBACK_CODES = {"upstream_bot_check", "upstream_forbidden"}
 
 
 def base_ydl_options(
@@ -283,12 +284,12 @@ def base_ydl_options(
     return options
 
 
-def _run_extract(url: str, options: dict[str, Any], download: bool) -> dict[str, Any]:
+def _run_extract(url: str, options: dict[str, Any], download: bool, *, log_errors: bool = True) -> dict[str, Any]:
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=download)
     except DownloadError as exc:
-        raise translate_ytdlp_error(str(exc)) from exc
+        raise translate_ytdlp_error(str(exc), log_warning=log_errors) from exc
     except APIError:
         raise
     except Exception as exc:  # noqa: BLE001 - yt-dlp extractors raise many types
@@ -807,12 +808,7 @@ def get_media_info(url: str, settings: Settings | None = None) -> dict[str, Any]
         return get_spotify_track_info(url, settings)
 
     if platform == "youtube":
-        info = run_youtube_with_fallback(
-            url,
-            settings,
-            lambda clients: {**base_ydl_options(settings, youtube_clients=clients), "skip_download": True},
-            download=False,
-        )
+        info = extract_youtube_info(url, settings)
     else:
         options = base_ydl_options(settings)
         options["skip_download"] = True
@@ -937,39 +933,168 @@ def find_output_file(workdir: Path, job_id: str, kind: str) -> Path:
     return max(candidates, key=lambda path: path.stat().st_size)
 
 
-def run_youtube_with_fallback(
+def _extract_youtube_via_proxy(
     url: str,
     settings: Settings,
-    options_builder: Callable[[tuple[str, ...] | None], dict[str, Any]],
+    proxy: str,
     *,
-    download: bool,
-    before_retry: Callable[[], None] | None = None,
+    clients: tuple[str, ...] | None = None,
+    quiet: bool = False,
 ) -> dict[str, Any]:
-    """Run a YouTube yt-dlp extraction, retrying with alternative player clients.
+    options = base_ydl_options(settings, youtube_clients=clients)
+    options.update(
+        {
+            "skip_download": True,
+            "proxy": f"http://{proxy}",
+            "socket_timeout": min(float(settings.ytdlp_socket_timeout), 15.0),
+            "retries": 0,
+            "extractor_retries": 0,
+        }
+    )
+    return _run_extract(url, options, download=False, log_errors=not quiet)
 
-    Cloud/datacenter IPs (Render, Fly, VPS) often get "Sign in to confirm you're
-    not a bot" from yt-dlp's default clients, while android_vr / web_embedded /
-    iOS-based clients can still return formats.
-    """
+
+def _validate_proxy_for_youtube(url: str, settings: Settings, proxy: str) -> bool:
+    try:
+        info = _extract_youtube_via_proxy(url, settings, proxy, clients=("android_vr",), quiet=True)
+        return bool(info.get("formats"))
+    except Exception:  # noqa: BLE001 - any failure means this proxy is unusable
+        return False
+
+
+def _extract_youtube_via_public_proxy(url: str, settings: Settings) -> tuple[dict[str, Any], str]:
+    """Extract YouTube info through a working public proxy (cached in Redis, else discovered)."""
     last_error: APIError | None = None
+    for _ in range(2):
+        proxies = proxy_pool.load_cached_proxies(settings)
+        if not proxies:
+            proxies = proxy_pool.discover_proxies(
+                settings,
+                lambda proxy: _validate_proxy_for_youtube(url, settings, proxy),
+            )
+        if not proxies:
+            break
+        for proxy in proxies:
+            try:
+                info = _extract_youtube_via_proxy(url, settings, proxy, quiet=True)
+            except APIError as exc:
+                last_error = exc
+                logger.warning("YouTube extraction via proxy %s failed (%s)", proxy, exc.code)
+                proxy_pool.mark_proxy_failed(settings, proxy)
+                continue
+            info["__vidgrab_via_proxy"] = proxy
+            return info, proxy
+    raise last_error or APIError(
+        "upstream_bot_check",
+        "YouTube is blocking the server's IP and no working fallback proxy was found. Please try again later.",
+        502,
+    )
+
+
+def extract_youtube_info(
+    url: str,
+    settings: Settings,
+    *,
+    allow_public_proxies: bool | None = None,
+) -> dict[str, Any]:
+    """Extract YouTube metadata/stream URLs without downloading media.
+
+    Tries yt-dlp's direct connection with alternative player clients first. If
+    YouTube bot-checks this server's IP, extraction is retried through a working
+    public proxy. The chosen proxy is recorded in ``info["__vidgrab_via_proxy"]``.
+    """
+    use_public_proxies = (
+        settings.ytdlp_public_proxies if allow_public_proxies is None else allow_public_proxies
+    )
+    last_error: APIError | None = None
+    blocked_error: APIError | None = None
+
     for index, clients in enumerate(YOUTUBE_CLIENT_ATTEMPTS, start=1):
-        options = options_builder(clients)
+        options = base_ydl_options(settings, youtube_clients=clients)
+        options["skip_download"] = True
         try:
-            return _run_extract(url, options, download=download)
+            info = _run_extract(url, options, download=False)
+            info["__vidgrab_via_proxy"] = None
+            return info
         except APIError as exc:
             last_error = exc
+            if exc.code in PROXY_FALLBACK_CODES:
+                blocked_error = blocked_error or exc
             if exc.code not in RETRYABLE_YOUTUBE_CODES or index == len(YOUTUBE_CLIENT_ATTEMPTS):
-                raise
+                break
             logger.warning(
-                "YouTube attempt %d/%d (clients=%s) failed with %s; trying another client",
+                "YouTube extraction attempt %d/%d (clients=%s) failed with %s; trying another client",
                 index,
                 len(YOUTUBE_CLIENT_ATTEMPTS),
                 ",".join(clients) if clients else "default",
                 exc.code,
             )
-            if before_retry:
-                before_retry()
-    raise last_error or APIError("download_failed", "The download failed unexpectedly. Please try again.", 500)
+
+    if blocked_error is not None and use_public_proxies and not settings.ytdlp_proxy:
+        logger.warning("YouTube bot-checked this server's IP; trying public proxy fallback")
+        try:
+            info, proxy = _extract_youtube_via_public_proxy(url, settings)
+            info["__vidgrab_via_proxy"] = proxy
+            logger.info("YouTube extraction succeeded through public proxy %s", proxy)
+            return info
+        except APIError as proxy_exc:
+            logger.warning("Public proxy fallback failed: %s", proxy_exc.code)
+            last_error = proxy_exc
+
+    raise blocked_error or last_error or APIError(
+        "download_failed", "The download failed unexpectedly. Please try again.", 500
+    )
+
+
+def download_youtube_info(
+    info: dict[str, Any],
+    *,
+    job_id: str,
+    workdir: Path,
+    format_id: str,
+    settings: Settings,
+    progress_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
+    postprocessor_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
+    audio_bitrate_kbps: int = AUDIO_BITRATE_KBPS,
+) -> dict[str, Any]:
+    """Download media for an already-extracted YouTube info dict (direct from this server)."""
+    proxy = info.pop("__vidgrab_via_proxy", None)
+
+    def build(proxy_url: str | None = None) -> dict[str, Any]:
+        options = build_download_options(
+            job_id=job_id,
+            workdir=workdir,
+            format_id=format_id,
+            settings=settings,
+            progress_hooks=progress_hooks,
+            postprocessor_hooks=postprocessor_hooks,
+            audio_bitrate_kbps=audio_bitrate_kbps,
+        )
+        if proxy_url:
+            options["proxy"] = proxy_url
+        return options
+
+    logger.info("Job %s: downloading media directly (%s)", job_id, format_id)
+    try:
+        with yt_dlp.YoutubeDL(build()) as ydl:
+            ydl.process_info(info)
+        return info
+    except DownloadError as exc:
+        message = strip_ansi(str(exc))
+        if proxy and ("403" in message or "Forbidden" in message or "unable to download video data" in message):
+            logger.warning(
+                "Job %s: direct media download failed (%s); retrying through extraction proxy %s",
+                job_id,
+                message[:160],
+                proxy,
+            )
+            try:
+                with yt_dlp.YoutubeDL(build(f"http://{proxy}")) as ydl:
+                    ydl.process_info(info)
+                return info
+            except DownloadError as retry_exc:
+                raise translate_ytdlp_error(str(retry_exc)) from retry_exc
+        raise translate_ytdlp_error(message) from exc
 
 
 DIAGNOSTIC_YOUTUBE_CLIENTS: tuple[tuple[str, ...] | None, ...] = (

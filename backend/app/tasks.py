@@ -18,12 +18,13 @@ from .config import get_settings
 from .downloader import (
     MIME_TYPES,
     SPOTIFY_AUDIO_BITRATE_KBPS,
+    available_js_runtimes,
     build_download_filename,
     build_download_options,
-    available_js_runtimes,
+    download_youtube_info,
+    extract_youtube_info,
     find_output_file,
     resolve_spotify_audio_sources,
-    run_youtube_with_fallback,
     tag_mp3_file,
     translate_ytdlp_error,
 )
@@ -238,19 +239,6 @@ def process_download(self, job_id: str) -> None:  # noqa: ARG001 - bind gives ac
             for attempt, source_url in enumerate(candidate_urls, start=1):
                 reporter.check_cancelled(force=True)
                 _clear_workdir(workdir)
-
-                def build_audio_options(clients):
-                    return build_download_options(
-                        job_id=job_id,
-                        workdir=workdir,
-                        format_id="mp3",
-                        settings=settings,
-                        progress_hooks=[reporter.on_progress],
-                        postprocessor_hooks=[reporter.on_postprocessor],
-                        audio_bitrate_kbps=SPOTIFY_AUDIO_BITRATE_KBPS,
-                        youtube_clients=clients,
-                    )
-
                 logger.info(
                     "Job %s: Spotify track %r -> candidate %d/%d %s",
                     job_id,
@@ -260,12 +248,21 @@ def process_download(self, job_id: str) -> None:  # noqa: ARG001 - bind gives ac
                     source_url,
                 )
                 try:
-                    info = run_youtube_with_fallback(
-                        source_url,
-                        settings,
-                        build_audio_options,
-                        download=True,
-                        before_retry=lambda: _clear_workdir(workdir),
+                    # Extraction uses a public proxy fallback when YouTube bot-checks this IP;
+                    # the media itself is then downloaded directly from this server.
+                    source_info = extract_youtube_info(source_url, settings)
+                    info = (
+                        download_youtube_info(
+                            source_info,
+                            job_id=job_id,
+                            workdir=workdir,
+                            format_id="mp3",
+                            settings=settings,
+                            progress_hooks=[reporter.on_progress],
+                            postprocessor_hooks=[reporter.on_postprocessor],
+                            audio_bitrate_kbps=SPOTIFY_AUDIO_BITRATE_KBPS,
+                        )
+                        or source_info
                     )
                     last_error = None
                     break
@@ -302,28 +299,32 @@ def process_download(self, job_id: str) -> None:  # noqa: ARG001 - bind gives ac
             thumbnail = str(job.get("thumbnail") or "").strip() or info.get("thumbnail")
             duration_value = float(job.get("duration") or 0)
         else:
-            def build_video_options(clients):
-                return build_download_options(
+            format_id = str(job.get("format_id") or "mp4-720")
+            logger.info("Job %s: downloading %s (%s)", job_id, job.get("url"), format_id)
+            if platform == "youtube":
+                source_info = extract_youtube_info(str(job["url"]), settings)
+                info = (
+                    download_youtube_info(
+                        source_info,
+                        job_id=job_id,
+                        workdir=workdir,
+                        format_id=format_id,
+                        settings=settings,
+                        progress_hooks=[reporter.on_progress],
+                        postprocessor_hooks=[reporter.on_postprocessor],
+                    )
+                    or source_info
+                )
+            else:
+                options = build_download_options(
                     job_id=job_id,
                     workdir=workdir,
-                    format_id=str(job.get("format_id") or "mp4-720"),
+                    format_id=format_id,
                     settings=settings,
                     progress_hooks=[reporter.on_progress],
                     postprocessor_hooks=[reporter.on_postprocessor],
-                    youtube_clients=clients,
                 )
-
-            logger.info("Job %s: downloading %s (%s)", job_id, job.get("url"), job.get("format_id"))
-            if platform == "youtube":
-                info = run_youtube_with_fallback(
-                    str(job["url"]),
-                    settings,
-                    build_video_options,
-                    download=True,
-                    before_retry=lambda: _clear_workdir(workdir),
-                )
-            else:
-                with yt_dlp.YoutubeDL(build_video_options(None)) as ydl:
+                with yt_dlp.YoutubeDL(options) as ydl:
                     info = ydl.extract_info(str(job["url"]), download=True)
 
             reporter.check_cancelled(force=True)

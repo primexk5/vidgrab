@@ -354,7 +354,7 @@ def test_spotify_search_falls_back_to_innertube(monkeypatch: _pytest.MonkeyPatch
     assert urls == ["https://www.youtube.com/watch?v=abc123"]
 
 
-def test_run_youtube_with_fallback_retries_other_clients(monkeypatch: _pytest.MonkeyPatch) -> None:
+def test_extract_youtube_info_retries_other_clients(monkeypatch: _pytest.MonkeyPatch) -> None:
     seen: list[dict] = []
 
     def fake_extract(url: str, options: dict, download: bool):
@@ -364,13 +364,68 @@ def test_run_youtube_with_fallback_retries_other_clients(monkeypatch: _pytest.Mo
         return {"id": "ok"}
 
     monkeypatch.setattr(_dl, "_run_extract", fake_extract)
-    result = _dl.run_youtube_with_fallback(
-        "https://www.youtube.com/watch?v=x",
-        get_settings(),
-        lambda clients: _dl.base_ydl_options(get_settings(), youtube_clients=clients),
-        download=False,
-    )
-    assert result == {"id": "ok"}
+    result = _dl.extract_youtube_info("https://www.youtube.com/watch?v=x", get_settings(), allow_public_proxies=False)
+    assert result["id"] == "ok"
+    assert result["__vidgrab_via_proxy"] is None
     assert len(seen) == 2
     assert "extractor_args" not in seen[0]
     assert seen[1]["extractor_args"]["youtube"]["player_client"] == ["android_vr"]
+
+
+def test_extract_youtube_info_uses_public_proxy_when_bot_checked(monkeypatch: _pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+
+    def fake_extract(url: str, options: dict, download: bool):
+        calls.append(options)
+        raise APIError("upstream_bot_check", "blocked", 502)
+
+    monkeypatch.setattr(_dl, "_run_extract", fake_extract)
+    monkeypatch.setattr(
+        _dl,
+        "_extract_youtube_via_public_proxy",
+        lambda url, settings: ({"id": "proxied", "title": "ok"}, "203.0.113.5:8080"),
+    )
+    monkeypatch.setenv("YTDLP_PROXY", "")
+    get_settings.cache_clear()
+    try:
+        result = _dl.extract_youtube_info("https://www.youtube.com/watch?v=x", get_settings())
+    finally:
+        get_settings.cache_clear()
+    assert result["id"] == "proxied"
+    assert result["__vidgrab_via_proxy"] == "203.0.113.5:8080"
+    assert len(calls) == len(_dl.YOUTUBE_CLIENT_ATTEMPTS)
+
+
+def test_extract_youtube_info_does_not_proxy_real_private_video(monkeypatch: _pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+
+    def fake_extract(url: str, options: dict, download: bool):
+        calls.append(options)
+        raise APIError("private_or_restricted", "This video is private.", 422)
+
+    monkeypatch.setattr(_dl, "_run_extract", fake_extract)
+    with _pytest.raises(APIError) as exc_info:
+        _dl.extract_youtube_info("https://www.youtube.com/watch?v=x", get_settings())
+    assert exc_info.value.code == "private_or_restricted"
+    assert len(calls) == 1
+
+
+def test_proxy_pool_cache_roundtrip(monkeypatch: _pytest.MonkeyPatch) -> None:
+    import fakeredis
+
+    from app import proxy_pool
+
+    fake = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(proxy_pool, "_redis_client", fake)
+    monkeypatch.setitem(proxy_pool._memory_cache, "proxies", [])
+    monkeypatch.setitem(proxy_pool._memory_cache, "expires", 0.0)
+    settings = get_settings()
+    try:
+        proxy_pool.save_cached_proxies(settings, ["203.0.113.5:8080", "203.0.113.6:3128"])
+        assert proxy_pool.load_cached_proxies(settings) == ["203.0.113.5:8080", "203.0.113.6:3128"]
+        proxy_pool.mark_proxy_failed(settings, "203.0.113.5:8080")
+        assert proxy_pool.load_cached_proxies(settings) == ["203.0.113.6:3128"]
+        proxy_pool.mark_proxy_failed(settings, "203.0.113.6:3128")
+        assert proxy_pool.load_cached_proxies(settings) == []
+    finally:
+        proxy_pool._redis_client = None

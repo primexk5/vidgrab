@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # Force IPv4 for yt-dlp/ffmpeg network access. Prevents long hangs on hosts
     # with broken IPv6 routing; set YTDLP_FORCE_IPV4=false on IPv6-only servers.
     ytdlp_force_ipv4: bool = True
+    # When YouTube bot-checks this server's IP, route only the small extraction
+    # request through a discovered free public proxy (media download stays direct).
+    ytdlp_public_proxies: bool = True
     max_duration_seconds: int = 4 * 60 * 60
 
     @field_validator("ytdlp_proxy", "ytdlp_cookies_file", mode="before")

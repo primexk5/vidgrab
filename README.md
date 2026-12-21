@@ -65,7 +65,7 @@ video_downloader/
     │   ├── downloader.py         # yt-dlp metadata/formats/options, Spotify metadata + audio matching + MP3 tagging
     │   ├── tasks.py              # Celery app, download task (incl. Spotify branch), progress reporter, cleanup beat task
     │   └── files.py              # Range-aware StreamingResponse + Content-Disposition
-    ├── tests/                    # pytest suite (92 tests, fakeredis, no network needed)
+    ├── tests/                    # pytest suite (95 tests, fakeredis, no network needed)
     ├── scripts/
     │   ├── entrypoint.sh         # optional yt-dlp upgrade on container start
     │   ├── start-all.sh          # single-container mode: Redis + Celery worker/beat + FastAPI (Render/Railway/Fly)
@@ -149,6 +149,7 @@ curl -s -OJ http://localhost:8000/file/$JOB
 | `YTDLP_COOKIES_FILE` | empty | Netscape cookies file for login-required/age-restricted videos (mount it into the containers, e.g. `/data/cookies.txt`) |
 | `YTDLP_SOCKET_TIMEOUT` | `30` | yt-dlp socket timeout |
 | `YTDLP_FORCE_IPV4` | `true` | Forces yt-dlp over IPv4 (`--force-ipv4`); prevents hangs on hosts with broken IPv6. Set `false` on IPv6-only servers |
+| `YTDLP_PUBLIC_PROXIES` | `true` | When YouTube bot-checks the server's IP (Render, Fly, VPS), yt-dlp's small extraction request is routed through a free public proxy discovered and cached automatically; the media itself is still downloaded directly. Ignored when `YTDLP_PROXY` is set. Set `false` to disable |
 | `MAX_DURATION_SECONDS` | `14400` | Maximum allowed media duration |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate limit window |
 | `INFO_RATE_LIMIT`, `DOWNLOAD_RATE_LIMIT`, `STATUS_RATE_LIMIT`, `FILE_RATE_LIMIT`, `DEFAULT_RATE_LIMIT` | `30 / 15 / 300 / 60 / 180` | Requests per IP per window |
@@ -184,7 +185,7 @@ Run tests:
 ```bash
 cd backend
 pip install -r requirements-dev.txt
-pytest -q          # 92 tests, uses fakeredis; no network required
+pytest -q          # 95 tests, uses fakeredis; no network required
 ```
 
 ### 3.5 Run the backend with Docker Compose
