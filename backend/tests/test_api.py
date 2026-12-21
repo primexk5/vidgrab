@@ -422,3 +422,9 @@ def test_spotify_rejects_video_formats(client: TestClient, store: JobStore, monk
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_format"
     assert called["fetch"] is False
+
+
+def test_health_accepts_head(client: TestClient) -> None:
+    # Render's port/health probes may use HEAD requests.
+    response = client.head("/health")
+    assert response.status_code == 200

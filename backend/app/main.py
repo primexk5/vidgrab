@@ -161,7 +161,7 @@ def root() -> dict[str, str]:
     return {"name": get_settings().app_name, "version": "1.0.0", "docs": "/docs", "health": "/health"}
 
 
-@app.get("/health", response_model=HealthResponse, tags=["meta"])
+@app.api_route("/health", methods=["GET", "HEAD"], response_model=HealthResponse, tags=["meta"])
 def health(request: Request) -> dict[str, Any]:
     store = _store(request)
     redis_ok = store.ping()
