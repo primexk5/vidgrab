@@ -28,6 +28,7 @@ video_downloader/
 │   ├── metro.config.js           # withNativeWind(config, { input: './src/global.css' })
 │   ├── tailwind.config.js        # nativewind/preset, darkMode: 'class', brand colors + spacing + fonts
 │   ├── nativewind-env.d.ts       # NativeWind className types
+│   ├── plugins/withProguardRules.js  # keeps AndroidX WorkManager/Room classes under R8 (release startup fix)
 │   ├── tsconfig.json             # @/* and ~/* path aliases to src/
 │   ├── .env / .env.example       # EXPO_PUBLIC_API_URL for local development
 │   ├── scripts/generate-assets.py# regenerates icon.png, adaptive icons, splash mark
@@ -435,7 +436,7 @@ Short form:
 eas build -p android --profile preview
 ```
 
-When the build finishes, EAS prints a URL and a QR code; the APK can be downloaded from the Expo dashboard or installed directly on a device. The `production` profile also produces an APK (`buildType: "apk"`) with an arm64-only release build.
+When the build finishes, EAS prints a URL and a QR code; the APK can be downloaded from the Expo dashboard or installed directly on a device. Both `preview` and `production` build arm64-v8a-only APKs (smaller/faster; compatible with modern Android phones including the tested Xiaomi). The release build keeps AndroidX WorkManager/Room classes via `plugins/withProguardRules.js` so R8 cannot break `InitializationProvider` at startup.
 
 Optional local verification build (no EAS, requires Android SDK + JDK 17/21):
 
