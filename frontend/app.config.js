@@ -35,6 +35,7 @@ module.exports = ({ config }) => {
       ],
       ['expo-video', { supportsPictureInPicture: false }],
       ['expo-audio', { enableBackgroundPlayback: false, recordAudioAndroid: false }],
+      require('./plugins/withProguardRules'),
     ],
   };
 };
