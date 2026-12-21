@@ -6,6 +6,9 @@ set -e
 
 export DATA_DIR="${DATA_DIR:-/data}"
 export REDIS_PORT="${REDIS_PORT:-6379}"
+# Limit glibc malloc arenas: multithreaded yt-dlp/node work on a small instance otherwise
+# retains a lot of RSS in the API process.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 mkdir -p "$DATA_DIR/downloads" "$DATA_DIR/tmp" "$DATA_DIR/redis"
 
 if [ "${AUTO_UPDATE_YTDLP:-0}" = "1" ]; then

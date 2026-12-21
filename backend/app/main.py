@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -209,6 +211,27 @@ def info(payload: InfoRequest) -> dict[str, Any]:
     return get_media_info(url, get_settings())
 
 
+def _mark_job_crashed(store: JobStore, job_id: str) -> None:
+    """Mark an inline job as failed if its process died (e.g. OOM) before finishing."""
+    try:
+        job = store.get_job(job_id)
+        if not job or job.get("status") not in ("queued", "downloading", "processing"):
+            return
+        store.update_job(
+            job_id,
+            status="failed",
+            stage="Failed",
+            error={
+                "code": "download_failed",
+                "message": "The download worker stopped unexpectedly (the server may be low on memory). Please try again.",
+            },
+            updated_at=time.time(),
+            ttl=get_settings().job_ttl_seconds,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not mark crashed job %s as failed", job_id, exc_info=True)
+
+
 @app.post(
     "/download",
     response_model=DownloadAccepted,
@@ -264,10 +287,22 @@ def create_download(payload: DownloadRequest, request: Request) -> dict[str, str
         )
 
     def _run_inline_job() -> None:
+        # Each job runs in its own short-lived process so yt-dlp/ffmpeg memory is
+        # returned to the OS when it finishes (important on 512 MB instances).
         try:
-            process_download.run(job_id)
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "app.job_runner", job_id],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                env=os.environ.copy(),
+            )
+            returncode = proc.wait()
         except Exception:  # noqa: BLE001
-            logger.exception("Inline download job %s crashed", job_id)
+            logger.exception("Inline download job %s could not start", job_id)
+            _mark_job_crashed(store, job_id)
+            return
+        if returncode != 0:
+            logger.error("Inline download job %s exited with code %s", job_id, returncode)
+            _mark_job_crashed(store, job_id)
 
     try:
         store.create_job(job_id, record)
