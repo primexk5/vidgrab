@@ -51,7 +51,7 @@ video_downloader/
 │       ├── store/                # themeStore, historyStore, downloadStore, shareStore (Zustand)
 │       ├── theme/colors.ts       # raw palette for navigators / icon color props
 │       └── types/                # media.ts, download.ts
-├── render.yaml                   # Render Blueprint: one Docker web service (Redis + Celery + FastAPI)
+├── render.yaml                   # Render Blueprint: one Docker web service (Redis + inline jobs + FastAPI)
 ├── .github/workflows/keep-alive.yml  # GitHub Actions cron: pings Render /health every 13 minutes
 └── backend/
     ├── app/
@@ -273,11 +273,11 @@ Services:
 
 ### 4.1 Option B — Render (single Docker web service)
 
-Render runs each service on its own filesystem, so the API and Celery worker must live in **one** container: `scripts/start-all.sh` starts Redis (localhost), the Celery worker with embedded beat, and uvicorn together. That container listens on Render's `$PORT` and shares `/data` between API and worker.
+Render runs each service on its own filesystem, so the API and download jobs must live in **one** container: `scripts/start-all.sh` starts Redis (localhost) and uvicorn together, and by default (`INLINE_JOBS=1`) runs each download job as an isolated subprocess inside that same container, so `/data` is shared. (Set `INLINE_JOBS=0` to run a Celery worker inside the container instead.) Everything listens on Render's `$PORT`.
 
 **Blueprint (easiest):** push this repository to GitHub/GitLab, then in Render choose **New → Blueprint**, select the repo, and apply. `render.yaml` creates a Docker web service `vidgrab-api` with:
 - Root directory `backend`, Dockerfile `./Dockerfile`, Docker command `/app/scripts/start-all.sh`
-- `DATA_DIR=/data`, `REDIS_URL=redis://127.0.0.1:6379/0`, `TRUST_PROXY_HEADERS=true`, `YTDLP_FORCE_IPV4=true`, `AUTO_UPDATE_YTDLP=1`, `WORKER_CONCURRENCY=1`
+- `DATA_DIR=/data`, `REDIS_URL=redis://127.0.0.1:6379/0`, `TRUST_PROXY_HEADERS=true`, `YTDLP_FORCE_IPV4=true`, `YTDLP_PUBLIC_PROXIES=true`, `INLINE_JOBS=1`, `AUTO_UPDATE_YTDLP=1`, `WORKER_CONCURRENCY=1`
 - Health check `/health`, plan `free`
 
 **Manual setup:** New → Web Service → Deploy from Git → Runtime **Docker**, Root Directory `backend`, Dockerfile `./Dockerfile`, Docker Command `/app/scripts/start-all.sh`; add the environment variables above; health check path `/health`.
