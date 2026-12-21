@@ -39,16 +39,19 @@ CONNECTIVITY_URL = "https://www.youtube.com/generate_204"
 CACHE_KEY = "ytdlp:public-proxies"
 DISCOVERY_LOCK_KEY = "ytdlp:public-proxies:discovering"
 DISCOVERY_FAILED_KEY = "ytdlp:public-proxies:failed"
+WARMUP_KEY = "ytdlp:public-proxies:warming"
 CACHE_TTL_SECONDS = 1800
 DISCOVERY_LOCK_TTL_SECONDS = 180
 DISCOVERY_FAILED_TTL_SECONDS = 60
+WARMUP_TTL_SECONDS = 240
 MAX_PER_SOURCE = 40
 MAX_CANDIDATES = 180
-CONNECT_WORKERS = 32
+CONNECT_WORKERS = 24
 CONNECT_TIMEOUT = 4.0
-# Keep validation concurrency low: on a 512 MB instance each yt-dlp process is costly.
-VALIDATE_WORKERS = 2
-MAX_VALIDATE = 12
+# Strictly one yt-dlp validation process at a time: each one (plus its Node.js
+# challenge solver) can use ~150 MB, which matters on a 512 MB instance.
+VALIDATE_WORKERS = 1
+MAX_VALIDATE = 10
 DEFAULT_WANT = 1
 
 _redis_client = None
@@ -298,3 +301,46 @@ def get_or_discover_proxies(
                     redis_client.delete(DISCOVERY_LOCK_KEY)
                 except Exception:  # noqa: BLE001
                     pass
+
+
+def mark_warmup_active(settings: Settings) -> None:
+    redis_client = _get_redis(settings)
+    if redis_client is not None:
+        try:
+            redis_client.set(WARMUP_KEY, "1", ex=WARMUP_TTL_SECONDS)
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not set warm-up marker", exc_info=True)
+
+
+def clear_warmup(settings: Settings) -> None:
+    redis_client = _get_redis(settings)
+    if redis_client is not None:
+        try:
+            redis_client.delete(WARMUP_KEY)
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not clear warm-up marker", exc_info=True)
+
+
+def wait_for_warmup(settings: Settings, timeout: float = 100.0) -> list[str]:
+    """If startup warm-up is running, wait for it and return the cached proxies (or [])."""
+    redis_client = _get_redis(settings)
+    if redis_client is None:
+        return []
+    try:
+        if not redis_client.get(WARMUP_KEY):
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(1.5)
+        cached = load_cached_proxies(settings)
+        if cached:
+            return cached
+        try:
+            if not redis_client.get(WARMUP_KEY):
+                break
+        except Exception:  # noqa: BLE001
+            break
+    return load_cached_proxies(settings)

@@ -994,6 +994,7 @@ def extract_youtube_info(
     settings: Settings,
     *,
     allow_public_proxies: bool | None = None,
+    wait_for_warmup: bool = True,
 ) -> dict[str, Any]:
     """Extract YouTube metadata/stream URLs without downloading media.
 
@@ -1004,6 +1005,24 @@ def extract_youtube_info(
     use_public_proxies = (
         settings.ytdlp_public_proxies if allow_public_proxies is None else allow_public_proxies
     )
+
+    # On hosted instances the startup warm-up prepares the proxy cache. Waiting for
+    # it here avoids two heavy yt-dlp extractions running at once on a small box.
+    if (
+        wait_for_warmup
+        and use_public_proxies
+        and not settings.ytdlp_proxy
+        and settings.trust_proxy_headers
+        and proxy_pool.wait_for_warmup(settings)
+    ):
+        try:
+            info, proxy = _extract_youtube_via_public_proxy(url, settings)
+            info["__vidgrab_via_proxy"] = proxy
+            logger.info("YouTube extraction succeeded through warm public proxy %s", proxy)
+            return info
+        except APIError as exc:
+            logger.warning("Warm public-proxy extraction failed (%s); trying direct clients", exc.code)
+
     last_error: APIError | None = None
     blocked_error: APIError | None = None
 
@@ -1101,9 +1120,17 @@ WARMUP_YOUTUBE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 def warm_youtube_proxies(settings: Settings | None = None) -> None:
     """Background helper: populate the public-proxy cache after startup on cloud hosts."""
     settings = settings or get_settings()
+    proxy_pool.mark_warmup_active(settings)
     try:
         proxy_pool.clear_cached_proxies(settings)
-        info = extract_youtube_info(WARMUP_YOUTUBE_URL, settings, allow_public_proxies=True)
+        info = extract_youtube_info(
+            WARMUP_YOUTUBE_URL,
+            settings,
+            allow_public_proxies=True,
+            wait_for_warmup=False,
+        )
         logger.info("Proxy warm-up finished (proxy=%s)", info.get("__vidgrab_via_proxy"))
     except Exception as exc:  # noqa: BLE001 - warm-up must never crash the API
         logger.warning("Proxy warm-up failed: %s", exc)
+    finally:
+        proxy_pool.clear_warmup(settings)

@@ -37,10 +37,10 @@ while [ "$i" -lt 40 ]; do
 done
 
 echo "[start-all] Starting Celery worker with embedded beat..."
-# Embedded beat (-B) avoids a separate process, which matters on 512 MB instances.
+# Solo pool + embedded beat avoids extra worker/beat processes, which matters on 512 MB instances.
 celery -A app.tasks worker \
   --loglevel=INFO \
-  --concurrency="${WORKER_CONCURRENCY:-1}" \
+  --pool=solo \
   --beat \
   --schedule=/tmp/celerybeat-schedule &
 
