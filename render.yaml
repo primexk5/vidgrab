@@ -36,3 +36,5 @@ services:
         value: "1"
       - key: WORKER_CONCURRENCY
         value: "1"
+      - key: INLINE_JOBS
+        value: "1"

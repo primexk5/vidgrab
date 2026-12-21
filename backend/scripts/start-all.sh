@@ -36,13 +36,17 @@ while [ "$i" -lt 40 ]; do
   sleep 0.5
 done
 
-echo "[start-all] Starting Celery worker with embedded beat..."
-# Solo pool + embedded beat avoids extra worker/beat processes, which matters on 512 MB instances.
-celery -A app.tasks worker \
-  --loglevel=INFO \
-  --pool=solo \
-  --beat \
-  --schedule=/tmp/celerybeat-schedule &
+export INLINE_JOBS="${INLINE_JOBS:-1}"
+if [ "$INLINE_JOBS" = "1" ]; then
+  echo "[start-all] Download jobs run inside the API process (INLINE_JOBS=1, no Celery worker)"
+else
+  echo "[start-all] Starting Celery worker with embedded beat..."
+  celery -A app.tasks worker \
+    --loglevel=INFO \
+    --pool=solo \
+    --beat \
+    --schedule=/tmp/celerybeat-schedule &
+fi
 
 echo "[start-all] Starting API on 0.0.0.0:${PORT:-8000}..."
 exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}"

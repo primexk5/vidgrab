@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     # When YouTube bot-checks this server's IP, route only the small extraction
     # request through a discovered free public proxy (media download stays direct).
     ytdlp_public_proxies: bool = True
+    # Run download jobs as threads inside the API process instead of Celery
+    # (used by start-all.sh on memory-limited single-container hosts like Render).
+    inline_jobs: bool = False
     max_duration_seconds: int = 4 * 60 * 60
 
     @field_validator("ytdlp_proxy", "ytdlp_cookies_file", mode="before")

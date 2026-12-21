@@ -45,7 +45,7 @@ from .schemas import (
 )
 from .security import detect_platform, validate_media_url
 from .storage import JobStore, create_redis_client
-from .tasks import process_download
+from .tasks import cleanup_expired_files, process_download
 
 logger = logging.getLogger(__name__)
 
@@ -61,15 +61,27 @@ async def lifespan(app: FastAPI):
     app.state.store = store
     app.state.rate_limiter = RateLimiter(store, settings.rate_limit_window_seconds)
 
+    stop_cleanup = threading.Event()
+    if settings.inline_jobs:
+        def _cleanup_loop() -> None:
+            while not stop_cleanup.wait(60.0):
+                try:
+                    cleanup_expired_files.run()
+                except Exception:  # noqa: BLE001 - never kill the API over cleanup
+                    logger.warning("Inline cleanup failed", exc_info=True)
+
+        threading.Thread(target=_cleanup_loop, daemon=True, name="vidgrab-cleanup").start()
+
     # On hosted/cloud instances (Render etc.) YouTube bot-checks the server IP, so
     # prepare the public-proxy cache in the background while the app starts serving.
     on_hosted_platform = bool(os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID")) or settings.trust_proxy_headers
     if settings.ytdlp_public_proxies and on_hosted_platform and not settings.ytdlp_proxy:
-        threading.Thread(target=warm_youtube_proxies, args=(settings,), daemon=True).start()
+        threading.Thread(target=warm_youtube_proxies, args=(settings,), daemon=True, name="vidgrab-warmup").start()
 
     try:
         yield
     finally:
+        stop_cleanup.set()
         client.close()
 
 
@@ -251,9 +263,18 @@ def create_download(payload: DownloadRequest, request: Request) -> dict[str, str
             }
         )
 
+    def _run_inline_job() -> None:
+        try:
+            process_download.run(job_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Inline download job %s crashed", job_id)
+
     try:
         store.create_job(job_id, record)
-        process_download.apply_async(args=[job_id], task_id=job_id)
+        if get_settings().inline_jobs:
+            threading.Thread(target=_run_inline_job, daemon=True, name=f"vidgrab-job-{job_id[:8]}").start()
+        else:
+            process_download.apply_async(args=[job_id], task_id=job_id)
     except Exception as exc:  # noqa: BLE001 - broker/Redis failures
         logger.exception("Could not enqueue download job")
         try:
