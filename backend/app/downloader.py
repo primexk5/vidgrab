@@ -68,6 +68,16 @@ def translate_ytdlp_error(raw_message: str) -> APIError:
     lowered = message.lower()
     logger.warning("yt-dlp error: %s", message[:500])
 
+    # YouTube shows this to datacenter/cloud IPs (Render, Fly, VPS, ...). It must be
+    # checked before the generic "sign in" rule below.
+    if any(token in lowered for token in ("not a bot", "bot check", "unusual traffic", "confirm you’re not a bot")):
+        return APIError(
+            "upstream_bot_check",
+            "YouTube is blocking the server's IP with a bot check. Add a proxy (YTDLP_PROXY) or a cookies file "
+            "(YTDLP_COOKIES_FILE) to the backend and try again.",
+            502,
+        )
+
     if any(
         token in lowered
         for token in (

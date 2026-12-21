@@ -73,6 +73,7 @@ const ERROR_TITLES: Record<string, string> = {
   transfer_failed: 'Transfer interrupted',
   no_match: 'No audio match found',
   upstream_forbidden: 'Download blocked by platform',
+  upstream_bot_check: 'Server blocked by YouTube',
 };
 
 export function errorTitle(code: string): string {

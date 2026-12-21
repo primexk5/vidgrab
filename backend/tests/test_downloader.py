@@ -330,3 +330,10 @@ def test_ytdlp_options_force_ipv4_by_default(monkeypatch: _pytest.MonkeyPatch) -
         assert "source_address" not in _dl.base_ydl_options(get_settings())
     finally:
         get_settings.cache_clear()
+
+
+def test_translate_bot_check_before_private_login() -> None:
+    raw = "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication."
+    error = translate_ytdlp_error(raw)
+    assert error.code == "upstream_bot_check"
+    assert "YTDLP_PROXY" in error.message
