@@ -11,7 +11,7 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://your-backend-domain.example.com"
+        "EXPO_PUBLIC_API_URL": "https://vidgrab-w3nx.onrender.com"
       }
     },
     "preview": {
@@ -20,7 +20,7 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://your-backend-domain.example.com"
+        "EXPO_PUBLIC_API_URL": "https://vidgrab-w3nx.onrender.com"
       }
     },
     "production": {
@@ -29,7 +29,7 @@
         "gradleCommand": ":app:assembleRelease -PreactNativeArchitectures=arm64-v8a"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://your-backend-domain.example.com"
+        "EXPO_PUBLIC_API_URL": "https://vidgrab-w3nx.onrender.com"
       }
     }
   }

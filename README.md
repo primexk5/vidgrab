@@ -62,13 +62,15 @@ video_downloader/
     │   ├── errors.py             # APIError ({"error": {"code", "message"}})
     │   ├── ratelimit.py          # Redis per-IP fixed-window rate limiter
     │   ├── storage.py            # Redis hash job store + cancel flags
-    │   ├── downloader.py         # yt-dlp metadata/formats/options, Spotify metadata + audio matching + MP3 tagging
+    │   ├── downloader.py         # yt-dlp metadata/formats/options, YouTube client + proxy fallback, Spotify matching, MP3 tagging
+    │   ├── proxy_pool.py         # discovers/caches free public proxies for YouTube extraction on bot-checked cloud IPs
     │   ├── tasks.py              # Celery app, download task (incl. Spotify branch), progress reporter, cleanup beat task
+    │   ├── job_runner.py         # single-job subprocess used by INLINE_JOBS (Render single-container mode)
     │   └── files.py              # Range-aware StreamingResponse + Content-Disposition
     ├── tests/                    # pytest suite (95 tests, fakeredis, no network needed)
     ├── scripts/
     │   ├── entrypoint.sh         # optional yt-dlp upgrade on container start
-    │   ├── start-all.sh          # single-container mode: Redis + Celery worker/beat + FastAPI (Render/Railway/Fly)
+    │   ├── start-all.sh          # single-container mode: Redis + FastAPI (+ inline job subprocesses or Celery) for Render/Railway/Fly
     │   └── update_ytdlp.sh       # daily update script (Docker + local modes)
     ├── cron/ytdlp-update.cron    # /etc/cron.d entry
     ├── requirements.txt          # fastapi, celery, redis, yt-dlp[default], httpx[socks], mutagen
@@ -149,7 +151,8 @@ curl -s -OJ http://localhost:8000/file/$JOB
 | `YTDLP_COOKIES_FILE` | empty | Netscape cookies file for login-required/age-restricted videos (mount it into the containers, e.g. `/data/cookies.txt`) |
 | `YTDLP_SOCKET_TIMEOUT` | `30` | yt-dlp socket timeout |
 | `YTDLP_FORCE_IPV4` | `true` | Forces yt-dlp over IPv4 (`--force-ipv4`); prevents hangs on hosts with broken IPv6. Set `false` on IPv6-only servers |
-| `YTDLP_PUBLIC_PROXIES` | `true` | When YouTube bot-checks the server's IP (Render, Fly, VPS), yt-dlp's small extraction request is routed through a free public proxy discovered and cached automatically; the media itself is still downloaded directly. Ignored when `YTDLP_PROXY` is set. Set `false` to disable |
+| `YTDLP_PUBLIC_PROXIES` | `true` | When YouTube bot-checks the server's IP (Render, Fly, VPS), yt-dlp's small extraction request is routed through a free public proxy discovered and cached automatically (30 min TTL); the media itself is still downloaded directly. Ignored when `YTDLP_PROXY` is set. Set `false` to disable |
+| `INLINE_JOBS` | `0` (`1` in start-all.sh/render.yaml) | `1` runs each download job as an isolated subprocess inside the API container instead of Celery. Used on Render's 512 MB free instance; the API also runs the 60 s cleanup loop in this mode |
 | `MAX_DURATION_SECONDS` | `14400` | Maximum allowed media duration |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate limit window |
 | `INFO_RATE_LIMIT`, `DOWNLOAD_RATE_LIMIT`, `STATUS_RATE_LIMIT`, `FILE_RATE_LIMIT`, `DEFAULT_RATE_LIMIT` | `30 / 15 / 300 / 60 / 180` | Requests per IP per window |
@@ -290,18 +293,17 @@ curl -s -X POST https://vidgrab-api.onrender.com/info -H 'Content-Type: applicat
 Then put that URL into `frontend/eas.json` (`build.preview.env.EXPO_PUBLIC_API_URL`) and build the APK from `frontend/`.
 
 Notes for Render:
+- **Single-container mode:** `render.yaml` / `start-all.sh` set `INLINE_JOBS=1`. Each download runs in its own short-lived Python process (`app/job_runner.py`) inside the API container, and the API runs the cleanup loop itself. This avoids a separate Celery worker/beat process, which is needed to fit Render's 512 MB free instance.
+- **YouTube bot-check fallback:** Render's shared IPs get “Sign in to confirm you're not a bot” from YouTube for every yt-dlp client. With `YTDLP_PUBLIC_PROXIES=true` (default), the backend automatically fetches public proxy lists, validates a working proxy, caches it in Redis for 30 minutes, and routes **only the small yt-dlp extraction request** through it. The media is then downloaded directly from Render. On startup the API pre-warms this cache in the background, so the first requests after a deploy/cold start may take a bit longer. For production, set `YTDLP_PROXY` to your own reliable proxy (public proxies are best-effort and can be slow/rate-limited) or mount `cookies.txt` and set `YTDLP_COOKIES_FILE`.
+- **Free plan speed:** 0.1 CPU is slow — expect roughly 1–3 minutes per download (YouTube extraction through the fallback proxy ~40–60 s, then FFmpeg conversion for MP3). The APK uses a 180 s request timeout for `/info`/`/download`.
 - **Free plan keep-alive:** the service sleeps after ~15 minutes without traffic; the first request afterwards takes ~30–60 s (cold start) and restarts the container (in-progress jobs are lost, Redis is empty again). The included GitHub Actions workflow (`.github/workflows/keep-alive.yml`) pings `https://<your-service>.onrender.com/health` every 13 minutes (minutes 2, 15, 28, 41, 54 of each hour) to keep the free instance awake. Set the URL after deploying:
   ```bash
-  gh variable set RENDER_BACKEND_URL --repo primexk5/vidgrab --body "https://your-service.onrender.com"
+  gh variable set RENDER_BACKEND_URL --repo primexk5/vidgrab --body "https://vidgrab-w3nx.onrender.com"
   ```
   The workflow falls back to `https://vidgrab-api.onrender.com` when the variable is not set. You can also trigger it manually from the Actions tab (`workflow_dispatch`).
 - **Keep-alive caveats:** GitHub can delay scheduled workflows by a few minutes during peak load (the cold-start curl timeout is 90 s so a delayed ping still wakes the service), and GitHub disables schedules in **public** repositories after 60 days without repository activity (push a commit or run the workflow manually to re-enable it). GitHub Actions minutes are free for public repositories; for a private repo the 13-minute schedule would exceed the 2,000 free minutes/month. For an always-on production backend use Render's Starter plan, or point a free external monitor (UptimeRobot, cron-job.org) at `/health` instead of relying on GitHub Actions.
-- **Memory:** the free instance has 512 MB. The script runs one Celery worker with embedded beat to stay within that; large 1080p merges may be tight.
 - **yt-dlp updates:** `AUTO_UPDATE_YTDLP=1` makes the container upgrade `yt-dlp[default]` on every start (useful after Render restarts/redeploys); set it to `0` for faster cold starts.
-- **Proxy/cookies:** add `YTDLP_PROXY` (and optionally mount/upload a cookies file for `YTDLP_COOKIES_FILE`) in Render's environment if YouTube blocks Render's IP ranges with 403 / "Sign in to confirm you're not a bot".
-- Render's IPs are shared datacenter IPs; if YouTube blocks them, the same `YTDLP_PROXY` fix as in §7 applies.
-
----
+- **Proxy/cookies:** add `YTDLP_PROXY` (and optionally upload a cookies file for `YTDLP_COOKIES_FILE`) in Render's environment if you want stable production downloads instead of the public-proxy fallback.
 
 ## 5. Mobile app
 
@@ -450,6 +452,7 @@ cd android && ./gradlew assembleRelease
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | Jobs hang on `Finding matching audio` / `Downloading` for minutes | The host has broken IPv6 routing and yt-dlp is stuck on an IPv6 `SYN-SENT` connection | Keep `YTDLP_FORCE_IPV4=true` (default). Check with `ss -tnp \| grep SYN-SENT`; only set `YTDLP_FORCE_IPV4=false` on IPv6-only networks. |
+| Render/cloud host: all downloads fail with `upstream_bot_check` (YouTube “Sign in to confirm you're not a bot”) | YouTube bot-checks datacenter IPs for every yt-dlp player client (confirmed on Render via client diagnostics) | The backend now falls back automatically: `YTDLP_PUBLIC_PROXIES=true` discovers a working free proxy for the extraction request only (cached 30 min) and downloads media directly. First request after a restart can take ~1–2 min; if it still fails, add your own `YTDLP_PROXY` or `YTDLP_COOKIES_FILE` in Render. |
 | `upstream_forbidden` — `unable to download video data: HTTP Error 403: Forbidden` | (1) No JS runtime available to yt-dlp (it warns `No supported JavaScript runtime could be found`), or (2) the source video is region/age-restricted, or (3) the server IP is blocked | Install Node.js 22+ or Deno 2.3+ on the host (the Docker image already includes Node 22); the worker log at startup prints `js-runtimes ...`. For Spotify, the worker automatically retries the next-best match when one candidate returns 403. If all candidates fail, update yt-dlp (`scripts/update_ytdlp.sh`) or configure `YTDLP_PROXY`. |
 | `Sign in to confirm you're not a bot`, HTTP 403, `Private video`, or sudden failures on all YouTube links | The VPS/datacenter IP is blocked or rate-limited by YouTube | Configure `YTDLP_PROXY` (ideally a residential/mobile proxy in a supported region) in `backend/.env`, then `docker compose up -d`. Lower `WORKER_CONCURRENCY` to 1–2. As a fallback, export cookies from a logged-in browser to a Netscape `cookies.txt`, mount it into the containers (e.g. `./cookies.txt:/data/cookies.txt:ro`) and set `YTDLP_COOKIES_FILE=/data/cookies.txt`. Prefer YouTube's official API/ToS-compliant alternatives for heavy production use. |
 | `upstream_rate_limited` (429 from the platform) | Platform temporarily throttling the server IP | Wait a few minutes, reduce concurrency, rotate/upgrade proxy. Our own per-IP limit returns `rate_limited` with a `Retry-After` header — that is separate. |
@@ -475,6 +478,7 @@ cd android && ./gradlew assembleRelease
 | Shared link opens app but nothing loads | Payload has no supported URL (image/file share or unsupported site) | Only YouTube/Facebook/TikTok links are handled; the app ignores other payloads. |
 | “Gallery access needed” after download | Storage/media permission denied (or permanently denied), or running in Expo Go | In a dev build/APK tap **Open Settings** and allow Photos/media, then **Try saving again**. In Expo Go this is a platform limitation of the media-library module — the file is still saved inside the app. |
 | Pause doesn't resume | Server/proxy stripped `Range` support or file expired | Our `/file` endpoint serves `206 Partial Content`; make sure your reverse proxy forwards the `Range` header (Nginx/Caddy do by default). Files older than `FILE_TTL_SECONDS` cannot resume — retry creates a fresh job. |
+| Render deploy keeps restarting / `/info` returns Render 502 | Free instance has 0.1 CPU / 512 MB and the old setup ran Redis + Celery worker + beat + API + yt-dlp at once | `start-all.sh` now runs jobs as isolated subprocesses (`INLINE_JOBS=1`), caps malloc arenas and validates proxies one at a time; make sure the Render service uses Docker Command `/app/scripts/start-all.sh` and env `INLINE_JOBS=1` |
 | `Unable to resolve "react-native-css-interop/jsx-runtime"` | pnpm strict hoisting hides NativeWind's runtime from `src/` | Already fixed by adding `react-native-css-interop@0.2.7` to dependencies. Keep it pinned to the version NativeWind uses. |
 | Dark mode toggle has no effect | `darkMode` not set to `class` or `colorScheme.set` not called | Ensure `tailwind.config.js` has `darkMode: 'class'` and the toggle writes through `useThemeStore().setPreference` (which calls `colorScheme.set`). Restart Metro with `npx expo start -c` after config changes. |
 | `expo-av` install fails / module not found | Removed in SDK 58 | Use `expo-video` for MP4 playback and `expo-audio` for MP3 playback, as done here. |
