@@ -53,6 +53,7 @@ video_downloader/
 │       └── types/                # media.ts, download.ts
 ├── render.yaml                   # Render Blueprint: one Docker web service (Redis + inline jobs + FastAPI)
 ├── .github/workflows/keep-alive.yml  # GitHub Actions cron: pings Render /health every 13 minutes
+├── cloudflare/keepalive/         # Cloudflare Worker cron (wrangler): reliable 13-minute keep-alive ping
 └── backend/
     ├── app/
     │   ├── main.py               # FastAPI app, routes, error handlers, rate-limit deps
@@ -296,11 +297,13 @@ Notes for Render:
 - **Single-container mode:** `render.yaml` / `start-all.sh` set `INLINE_JOBS=1`. Each download runs in its own short-lived Python process (`app/job_runner.py`) inside the API container, and the API runs the cleanup loop itself. This avoids a separate Celery worker/beat process, which is needed to fit Render's 512 MB free instance.
 - **YouTube bot-check fallback:** Render's shared IPs get “Sign in to confirm you're not a bot” from YouTube for every yt-dlp client. With `YTDLP_PUBLIC_PROXIES=true` (default), the backend automatically fetches public proxy lists, validates a working proxy, caches it in Redis for 30 minutes, and routes **only the small yt-dlp extraction request** through it. The media is then downloaded directly from Render. On startup the API pre-warms this cache in the background, so the first requests after a deploy/cold start may take a bit longer. For production, set `YTDLP_PROXY` to your own reliable proxy (public proxies are best-effort and can be slow/rate-limited) or mount `cookies.txt` and set `YTDLP_COOKIES_FILE`.
 - **Free plan speed:** 0.1 CPU is slow — expect roughly 1–3 minutes per download (YouTube extraction through the fallback proxy ~40–60 s, then FFmpeg conversion for MP3). The APK uses a 180 s request timeout for `/info`/`/download`.
-- **Free plan keep-alive:** the service sleeps after ~15 minutes without traffic; the first request afterwards takes ~30–60 s (cold start) and restarts the container (in-progress jobs are lost, Redis is empty again). The included GitHub Actions workflow (`.github/workflows/keep-alive.yml`) pings `https://<your-service>.onrender.com/health` every 13 minutes (minutes 2, 15, 28, 41, 54 of each hour) to keep the free instance awake. Set the URL after deploying:
+- **Free plan keep-alive:** the service sleeps after ~15 minutes without traffic; the first request afterwards takes ~30–60 s (cold start) and restarts the container (in-progress jobs are lost, Redis is empty again). A **Cloudflare Worker cron** (`cloudflare/keepalive/`) pings `https://vidgrab-w3nx.onrender.com/health` every 13 minutes (minutes 2, 15, 28, 41, 54 UTC) and retries 3× with an 8 s delay for cold starts. It is deployed at `https://vidgrab-keepalive.claudecode7f.workers.dev` (a GET to that URL pings on demand). To redeploy or move it to another backend URL:
   ```bash
-  gh variable set RENDER_BACKEND_URL --repo primexk5/vidgrab --body "https://vidgrab-w3nx.onrender.com"
+  cd cloudflare/keepalive
+  # edit BACKEND_URL in wrangler.jsonc if needed
+  npx wrangler deploy
   ```
-  The workflow falls back to `https://vidgrab-api.onrender.com` when the variable is not set. You can also trigger it manually from the Actions tab (`workflow_dispatch`).
+  A GitHub Actions workflow (`.github/workflows/keep-alive.yml`) is also included as a backup; it uses the repository variable `RENDER_BACKEND_URL` (falling back to `https://vidgrab-api.onrender.com`). Note that GitHub sometimes delays scheduled workflows and can disable them after long repo inactivity, which is why the Cloudflare Worker is the primary keep-alive.
 - **Keep-alive caveats:** GitHub can delay scheduled workflows by a few minutes during peak load (the cold-start curl timeout is 90 s so a delayed ping still wakes the service), and GitHub disables schedules in **public** repositories after 60 days without repository activity (push a commit or run the workflow manually to re-enable it). GitHub Actions minutes are free for public repositories; for a private repo the 13-minute schedule would exceed the 2,000 free minutes/month. For an always-on production backend use Render's Starter plan, or point a free external monitor (UptimeRobot, cron-job.org) at `/health` instead of relying on GitHub Actions.
 - **yt-dlp updates:** `AUTO_UPDATE_YTDLP=1` makes the container upgrade `yt-dlp[default]` on every start (useful after Render restarts/redeploys); set it to `0` for faster cold starts.
 - **Proxy/cookies:** add `YTDLP_PROXY` (and optionally upload a cookies file for `YTDLP_COOKIES_FILE`) in Render's environment if you want stable production downloads instead of the public-proxy fallback.
