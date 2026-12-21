@@ -23,6 +23,7 @@ from .downloader import (
     available_js_runtimes,
     find_output_file,
     resolve_spotify_audio_sources,
+    run_youtube_with_fallback,
     tag_mp3_file,
     translate_ytdlp_error,
 )
@@ -237,15 +238,19 @@ def process_download(self, job_id: str) -> None:  # noqa: ARG001 - bind gives ac
             for attempt, source_url in enumerate(candidate_urls, start=1):
                 reporter.check_cancelled(force=True)
                 _clear_workdir(workdir)
-                options = build_download_options(
-                    job_id=job_id,
-                    workdir=workdir,
-                    format_id="mp3",
-                    settings=settings,
-                    progress_hooks=[reporter.on_progress],
-                    postprocessor_hooks=[reporter.on_postprocessor],
-                    audio_bitrate_kbps=SPOTIFY_AUDIO_BITRATE_KBPS,
-                )
+
+                def build_audio_options(clients):
+                    return build_download_options(
+                        job_id=job_id,
+                        workdir=workdir,
+                        format_id="mp3",
+                        settings=settings,
+                        progress_hooks=[reporter.on_progress],
+                        postprocessor_hooks=[reporter.on_postprocessor],
+                        audio_bitrate_kbps=SPOTIFY_AUDIO_BITRATE_KBPS,
+                        youtube_clients=clients,
+                    )
+
                 logger.info(
                     "Job %s: Spotify track %r -> candidate %d/%d %s",
                     job_id,
@@ -255,27 +260,24 @@ def process_download(self, job_id: str) -> None:  # noqa: ARG001 - bind gives ac
                     source_url,
                 )
                 try:
-                    with yt_dlp.YoutubeDL(options) as ydl:
-                        info = ydl.extract_info(source_url, download=True) or {}
+                    info = run_youtube_with_fallback(
+                        source_url,
+                        settings,
+                        build_audio_options,
+                        download=True,
+                        before_retry=lambda: _clear_workdir(workdir),
+                    )
                     last_error = None
                     break
-                except DownloadError as exc:
-                    error = translate_ytdlp_error(str(exc))
-                    last_error = error
-                    if attempt < len(candidate_urls) and error.code != "upstream_rate_limited":
-                        logger.warning(
-                            "Job %s: Spotify candidate %s failed (%s: %s); trying next match",
-                            job_id,
-                            source_url,
-                            error.code,
-                            error.message,
-                        )
-                        continue
-                    raise error
                 except APIError as exc:
                     last_error = exc
                     if attempt < len(candidate_urls) and exc.code != "upstream_rate_limited":
-                        logger.warning("Job %s: Spotify candidate %s failed (%s); trying next match", job_id, source_url, exc.code)
+                        logger.warning(
+                            "Job %s: Spotify candidate %s failed (%s); trying next match",
+                            job_id,
+                            source_url,
+                            exc.code,
+                        )
                         continue
                     raise
             if last_error is not None:
@@ -300,18 +302,29 @@ def process_download(self, job_id: str) -> None:  # noqa: ARG001 - bind gives ac
             thumbnail = str(job.get("thumbnail") or "").strip() or info.get("thumbnail")
             duration_value = float(job.get("duration") or 0)
         else:
-            options = build_download_options(
-                job_id=job_id,
-                workdir=workdir,
-                format_id=str(job.get("format_id") or "mp4-720"),
-                settings=settings,
-                progress_hooks=[reporter.on_progress],
-                postprocessor_hooks=[reporter.on_postprocessor],
-            )
+            def build_video_options(clients):
+                return build_download_options(
+                    job_id=job_id,
+                    workdir=workdir,
+                    format_id=str(job.get("format_id") or "mp4-720"),
+                    settings=settings,
+                    progress_hooks=[reporter.on_progress],
+                    postprocessor_hooks=[reporter.on_postprocessor],
+                    youtube_clients=clients,
+                )
 
             logger.info("Job %s: downloading %s (%s)", job_id, job.get("url"), job.get("format_id"))
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(str(job["url"]), download=True)
+            if platform == "youtube":
+                info = run_youtube_with_fallback(
+                    str(job["url"]),
+                    settings,
+                    build_video_options,
+                    download=True,
+                    before_retry=lambda: _clear_workdir(workdir),
+                )
+            else:
+                with yt_dlp.YoutubeDL(build_video_options(None)) as ydl:
+                    info = ydl.extract_info(str(job["url"]), download=True)
 
             reporter.check_cancelled(force=True)
 

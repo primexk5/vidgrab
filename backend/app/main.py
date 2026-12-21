@@ -22,6 +22,7 @@ from .config import get_settings
 from .downloader import (
     EXTENSIONS,
     SPOTIFY_AUDIO_BITRATE_KBPS,
+    diagnose_youtube,
     fetch_spotify_track,
     get_media_info,
     parse_format_id,
@@ -173,6 +174,15 @@ def health(request: Request) -> dict[str, Any]:
         "yt_dlp": yt_dlp.version.__version__,
         "version": "1.0.0",
     }
+
+
+@app.get("/debug/youtube", tags=["meta"])
+def debug_youtube(url: str) -> dict[str, Any]:
+    """Temporary diagnostics endpoint: shows which yt-dlp clients work from this host."""
+    target = validate_media_url(url)
+    if detect_platform(target) != "youtube":
+        raise APIError("invalid_url", "Diagnostics only support YouTube URLs.", 422)
+    return diagnose_youtube(target, get_settings())
 
 
 @app.post(

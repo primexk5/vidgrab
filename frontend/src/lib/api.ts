@@ -5,7 +5,8 @@ import type { CreateJobResponse, MediaInfo, ServerJobStatus } from '@/types/medi
 
 export const api = create({
   baseURL: API_BASE_URL,
-  timeout: 45_000,
+  // /info on the Render free instance can wait for a cold start plus yt-dlp retries.
+  timeout: 120_000,
   headers: {
     'Content-Type': 'application/json',
     Accept: 'application/json',

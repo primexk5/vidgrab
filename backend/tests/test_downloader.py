@@ -337,3 +337,40 @@ def test_translate_bot_check_before_private_login() -> None:
     error = translate_ytdlp_error(raw)
     assert error.code == "upstream_bot_check"
     assert "YTDLP_PROXY" in error.message
+
+
+def test_spotify_search_falls_back_to_innertube(monkeypatch: _pytest.MonkeyPatch) -> None:
+    calls: list[bool] = []
+
+    def fake_search(query: str, settings, *, skip_webpage: bool):
+        calls.append(skip_webpage)
+        if not skip_webpage:
+            raise APIError("upstream_bot_check", "blocked", 502)
+        return {"entries": [{"id": "abc123", "title": "Test", "duration": 100}]}
+
+    monkeypatch.setattr(_dl, "_youtube_search", fake_search)
+    urls = _dl.resolve_spotify_audio_sources("Test audio", 100, get_settings())
+    assert calls == [False, True]
+    assert urls == ["https://www.youtube.com/watch?v=abc123"]
+
+
+def test_run_youtube_with_fallback_retries_other_clients(monkeypatch: _pytest.MonkeyPatch) -> None:
+    seen: list[dict] = []
+
+    def fake_extract(url: str, options: dict, download: bool):
+        seen.append(options)
+        if len(seen) == 1:
+            raise APIError("upstream_bot_check", "blocked", 502)
+        return {"id": "ok"}
+
+    monkeypatch.setattr(_dl, "_run_extract", fake_extract)
+    result = _dl.run_youtube_with_fallback(
+        "https://www.youtube.com/watch?v=x",
+        get_settings(),
+        lambda clients: _dl.base_ydl_options(get_settings(), youtube_clients=clients),
+        download=False,
+    )
+    assert result == {"id": "ok"}
+    assert len(seen) == 2
+    assert "extractor_args" not in seen[0]
+    assert seen[1]["extractor_args"]["youtube"]["player_client"] == ["android_vr"]

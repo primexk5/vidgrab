@@ -65,7 +65,7 @@ video_downloader/
     │   ├── downloader.py         # yt-dlp metadata/formats/options, Spotify metadata + audio matching + MP3 tagging
     │   ├── tasks.py              # Celery app, download task (incl. Spotify branch), progress reporter, cleanup beat task
     │   └── files.py              # Range-aware StreamingResponse + Content-Disposition
-    ├── tests/                    # pytest suite (90 tests, fakeredis, no network needed)
+    ├── tests/                    # pytest suite (92 tests, fakeredis, no network needed)
     ├── scripts/
     │   ├── entrypoint.sh         # optional yt-dlp upgrade on container start
     │   ├── start-all.sh          # single-container mode: Redis + Celery worker/beat + FastAPI (Render/Railway/Fly)
@@ -184,7 +184,7 @@ Run tests:
 ```bash
 cd backend
 pip install -r requirements-dev.txt
-pytest -q          # 90 tests, uses fakeredis; no network required
+pytest -q          # 92 tests, uses fakeredis; no network required
 ```
 
 ### 3.5 Run the backend with Docker Compose

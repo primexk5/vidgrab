@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
@@ -226,7 +227,31 @@ def available_js_runtimes() -> dict[str, dict[str, Any]]:
     return runtimes
 
 
-def base_ydl_options(settings: Settings | None = None) -> dict[str, Any]:
+# Ordered fallbacks for YouTube extraction. yt-dlp's default clients (tv_samsung,
+# visionos) frequently trigger "Sign in to confirm you're not a bot" on cloud
+# IPs like Render/Fly/VPS, while these clients often still work.
+YOUTUBE_CLIENT_ATTEMPTS: tuple[tuple[str, ...] | None, ...] = (
+    None,
+    ("android_vr",),
+    ("web_embedded",),
+    ("ios", "web_safari", "mweb", "tv_simply"),
+)
+RETRYABLE_YOUTUBE_CODES = {
+    "upstream_bot_check",
+    "upstream_forbidden",
+    "private_or_restricted",
+    "unsupported_url",
+    "download_failed",
+    "video_unavailable",
+}
+
+
+def base_ydl_options(
+    settings: Settings | None = None,
+    *,
+    youtube_clients: tuple[str, ...] | list[str] | None = None,
+    skip_webpage: bool = False,
+) -> dict[str, Any]:
     settings = settings or get_settings()
     options: dict[str, Any] = {
         "js_runtimes": available_js_runtimes() or {"deno": {}},
@@ -247,6 +272,14 @@ def base_ydl_options(settings: Settings | None = None) -> dict[str, Any]:
     if settings.ytdlp_force_ipv4:
         # Equivalent to `yt-dlp --force-ipv4`.
         options["source_address"] = "0.0.0.0"
+    extractor_args: dict[str, dict[str, list[str]]] = {}
+    if youtube_clients:
+        extractor_args["youtube"] = {"player_client": list(youtube_clients)}
+    if skip_webpage:
+        # Search via the InnerTube API instead of the YouTube results webpage.
+        extractor_args["youtubetab"] = {"skip": ["webpage"]}
+    if extractor_args:
+        options["extractor_args"] = extractor_args
     return options
 
 
@@ -691,18 +724,31 @@ def rank_audio_candidates(
     return ranked[:limit]
 
 
-def resolve_spotify_audio_sources(query: str, expected_duration: int, settings: Settings) -> list[str]:
-    """Search for public audio sources matching a Spotify track, best match first."""
-    options = base_ydl_options(settings)
+def _youtube_search(query: str, settings: Settings, *, skip_webpage: bool) -> dict[str, Any]:
+    options = base_ydl_options(settings, skip_webpage=skip_webpage)
     options.update({"skip_download": True, "extract_flat": "in_playlist", "playlistend": SPOTIFY_MATCH_LIMIT})
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(f"ytsearch{SPOTIFY_MATCH_LIMIT}:{query}", download=False)
+            return ydl.extract_info(f"ytsearch{SPOTIFY_MATCH_LIMIT}:{query}", download=False) or {}
     except DownloadError as exc:
         raise translate_ytdlp_error(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - yt-dlp extractors raise many types
         logger.exception("yt-dlp search failed for Spotify track")
         raise APIError("download_failed", "Could not search for a matching audio source. Please try again.", 502) from exc
+
+
+def resolve_spotify_audio_sources(query: str, expected_duration: int, settings: Settings) -> list[str]:
+    """Search for public audio sources matching a Spotify track, best match first."""
+    try:
+        # The normal search gives the best ranking for track matching.
+        info = _youtube_search(query, settings, skip_webpage=False)
+    except APIError as exc:
+        if exc.code not in RETRYABLE_YOUTUBE_CODES:
+            raise
+        # On cloud IPs the results webpage may be bot-checked; the InnerTube search
+        # API (skip_webpage) often still works, with slightly different ranking.
+        logger.warning("YouTube search failed (%s); retrying via the InnerTube search API", exc.code)
+        info = _youtube_search(query, settings, skip_webpage=True)
 
     entries = [entry for entry in (info.get("entries") or []) if entry] if isinstance(info, dict) else []
     candidates = rank_audio_candidates(entries, expected_duration, limit=3)
@@ -760,10 +806,17 @@ def get_media_info(url: str, settings: Settings | None = None) -> dict[str, Any]
     if platform == "spotify":
         return get_spotify_track_info(url, settings)
 
-    options = base_ydl_options(settings)
-    options["skip_download"] = True
-
-    info = _run_extract(url, options, download=False)
+    if platform == "youtube":
+        info = run_youtube_with_fallback(
+            url,
+            settings,
+            lambda clients: {**base_ydl_options(settings, youtube_clients=clients), "skip_download": True},
+            download=False,
+        )
+    else:
+        options = base_ydl_options(settings)
+        options["skip_download"] = True
+        info = _run_extract(url, options, download=False)
 
     if info.get("is_live"):
         raise APIError("unsupported_url", "Live streams are not supported.", 422)
@@ -806,10 +859,11 @@ def build_download_options(
     progress_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
     postprocessor_hooks: list[Callable[[dict[str, Any]], None]] | None = None,
     audio_bitrate_kbps: int = AUDIO_BITRATE_KBPS,
+    youtube_clients: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """yt-dlp options for downloading and post-processing one job."""
     kind, height = parse_format_id(format_id)
-    options = base_ydl_options(settings)
+    options = base_ydl_options(settings, youtube_clients=youtube_clients)
     options.update(
         {
             "outtmpl": str(workdir / f"{job_id}.%(ext)s"),
@@ -881,3 +935,99 @@ def find_output_file(workdir: Path, job_id: str, kind: str) -> Path:
     if not candidates:
         raise APIError("download_failed", "The download finished but no output file was produced.", 500)
     return max(candidates, key=lambda path: path.stat().st_size)
+
+
+def run_youtube_with_fallback(
+    url: str,
+    settings: Settings,
+    options_builder: Callable[[tuple[str, ...] | None], dict[str, Any]],
+    *,
+    download: bool,
+    before_retry: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Run a YouTube yt-dlp extraction, retrying with alternative player clients.
+
+    Cloud/datacenter IPs (Render, Fly, VPS) often get "Sign in to confirm you're
+    not a bot" from yt-dlp's default clients, while android_vr / web_embedded /
+    iOS-based clients can still return formats.
+    """
+    last_error: APIError | None = None
+    for index, clients in enumerate(YOUTUBE_CLIENT_ATTEMPTS, start=1):
+        options = options_builder(clients)
+        try:
+            return _run_extract(url, options, download=download)
+        except APIError as exc:
+            last_error = exc
+            if exc.code not in RETRYABLE_YOUTUBE_CODES or index == len(YOUTUBE_CLIENT_ATTEMPTS):
+                raise
+            logger.warning(
+                "YouTube attempt %d/%d (clients=%s) failed with %s; trying another client",
+                index,
+                len(YOUTUBE_CLIENT_ATTEMPTS),
+                ",".join(clients) if clients else "default",
+                exc.code,
+            )
+            if before_retry:
+                before_retry()
+    raise last_error or APIError("download_failed", "The download failed unexpectedly. Please try again.", 500)
+
+
+DIAGNOSTIC_YOUTUBE_CLIENTS: tuple[tuple[str, ...] | None, ...] = (
+    None,
+    ("android_vr",),
+    ("web_embedded",),
+    ("web_safari",),
+    ("ios",),
+    ("mweb",),
+    ("tv",),
+    ("tv_simply",),
+    ("android",),
+)
+
+
+def diagnose_youtube(url: str, settings: Settings | None = None) -> dict[str, Any]:
+    """Temporary diagnostics: report which yt-dlp clients work from this host."""
+    settings = settings or get_settings()
+    client_results: list[dict[str, Any]] = []
+    for clients in DIAGNOSTIC_YOUTUBE_CLIENTS:
+        options = base_ydl_options(settings, youtube_clients=clients)
+        options["skip_download"] = True
+        started = time.monotonic()
+        entry: dict[str, Any] = {"clients": list(clients) if clients else "default"}
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+            formats = info.get("formats") or []
+            entry.update(
+                {
+                    "ok": True,
+                    "format_count": len(formats),
+                    "formats": [
+                        f"{fmt.get('format_id')}:{fmt.get('ext')}:{fmt.get('vcodec')}:{fmt.get('acodec')}:{fmt.get('height')}"
+                        for fmt in formats[:5]
+                    ],
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostics
+            entry.update({"ok": False, "error": strip_ansi(str(exc))[:240]})
+        entry["elapsed"] = round(time.monotonic() - started, 1)
+        client_results.append(entry)
+
+    search_results: dict[str, Any] = {}
+    for label, skip in (("webpage", False), ("skip_webpage", True)):
+        options = base_ydl_options(settings, skip_webpage=skip)
+        options.update({"skip_download": True, "extract_flat": "in_playlist", "playlistend": 3})
+        started = time.monotonic()
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info("ytsearch3:test query", download=False) or {}
+            entries = [entry for entry in (info.get("entries") or []) if entry] if isinstance(info, dict) else []
+            search_results[label] = {"ok": True, "count": len(entries), "elapsed": round(time.monotonic() - started, 1)}
+        except Exception as exc:  # noqa: BLE001 - diagnostics
+            search_results[label] = {
+                "ok": False,
+                "error": strip_ansi(str(exc))[:240],
+                "elapsed": round(time.monotonic() - started, 1),
+            }
+
+    return {"url": url, "clients": client_results, "search": search_results}
